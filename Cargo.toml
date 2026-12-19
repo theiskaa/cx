@@ -1,0 +1,10 @@
+[package]
+name = "cx"
+version = "0.1.0"
+edition = "2021"
+description = "Run Codex under separate accounts, one CODEX_HOME per profile"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
