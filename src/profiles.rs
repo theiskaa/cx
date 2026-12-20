@@ -1,28 +1,45 @@
-//! Creates, lists, and removes local Codex profiles.
+//! Stores profiles under a separate directory for each provider.
 
+use crate::{lifecycle::lock_account, provider::Provider};
 use anyhow::{bail, Context, Result};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use std::env;
-use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::symlink;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
-/// An account as displayed by the picker and list command.
+/// A named account and the directory used by its provider.
 pub(crate) struct Profile {
+    pub(crate) provider: Provider,
     pub(crate) name: String,
-    pub(crate) signed_in: Option<bool>,
-    pub(crate) email: Option<String>,
+    pub(crate) entry: PathBuf,
 }
 
-fn dir() -> Result<PathBuf> {
-    if let Some(dir) = env::var_os("CX_PROFILES_DIR") {
-        return Ok(PathBuf::from(dir));
+impl Profile {
+    /// Returns the unambiguous command-line name for this account.
+    pub(crate) fn shortcut(&self) -> String {
+        format!("{}:{}", self.provider.id(), self.name)
     }
-    let home = env::var_os("HOME").context("HOME is not set")?;
-    Ok(Path::new(&home).join(".codex-profiles"))
+
+    /// Resolves the stable path used by the provider for credential storage.
+    pub(crate) fn home(&self) -> Result<PathBuf> {
+        self.entry
+            .canonicalize()
+            .with_context(|| format!("cannot resolve {}", self.entry.display()))
+    }
+}
+
+/// Splits an optional provider prefix from a profile name.
+pub(crate) fn selector(input: &str) -> Result<(Option<Provider>, &str)> {
+    let Some((id, name)) = input.split_once(':') else {
+        check_existing_name(input)?;
+        return Ok((None, input));
+    };
+    let provider = Provider::ALL
+        .into_iter()
+        .find(|provider| provider.id() == id)
+        .with_context(|| format!("unknown provider '{id}'; use codex or claude"))?;
+    check_existing_name(name)?;
+    Ok((Some(provider), name))
 }
 
 fn check_existing_name(name: &str) -> Result<()> {
@@ -50,78 +67,110 @@ pub(crate) fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a profile that already exists, including legacy names.
-pub(crate) fn existing(name: &str) -> Result<PathBuf> {
-    check_existing_name(name)?;
-    let home = dir()?.join(name);
-    match fs::metadata(&home) {
-        Ok(metadata) if metadata.is_dir() => Ok(home),
-        Ok(_) => bail!("{} is not a profile directory", home.display()),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            bail!("no account '{name}'; run: cx add {name}")
+/// Finds exact matches without probing the sign-in state of unrelated accounts.
+pub(crate) fn matches(input: &str, include_dangling: bool) -> Result<Vec<Profile>> {
+    let (selected, name) = selector(input)?;
+    let mut matches = Vec::new();
+    for provider in Provider::ALL {
+        if selected.is_some_and(|selected| provider != selected) {
+            continue;
         }
-        Err(error) => Err(error).with_context(|| format!("cannot access {}", home.display())),
+        let Some(root) = provider.root()? else {
+            if selected.is_some() {
+                bail!("no profile directory configured for {}", provider.label());
+            }
+            continue;
+        };
+        let home = root.join(name);
+        if is_profile(&home, include_dangling)? {
+            matches.push(Profile {
+                provider,
+                name: name.to_owned(),
+                entry: home,
+            });
+        }
+    }
+    Ok(matches)
+}
+
+fn is_profile(path: &Path, include_dangling: bool) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Ok(include_dangling && path.is_symlink())
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
     }
 }
 
-/// Creates a new profile and links any shared Codex configuration.
-pub(crate) fn create(name: &str) -> Result<PathBuf> {
+/// Creates and signs in an account under the same name lock used by removal.
+pub(crate) fn add(provider: Provider, name: &str) -> Result<()> {
     check_name(name)?;
-    let root = dir()?;
+    let root = provider
+        .root()?
+        .with_context(|| format!("no profile directory configured for {}", provider.label()))?;
+    provider.require_installed()?;
     fs::create_dir_all(&root).with_context(|| format!("cannot create {}", root.display()))?;
     let home = root.join(name);
+    let _lock = lock_account(&home)?;
     if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&home) {
         if error.kind() == ErrorKind::AlreadyExists {
-            bail!("'{name}' already exists; run: cx login {name}");
+            bail!(
+                "{} account '{name}' already exists; run: cx login {}:{name}",
+                provider.label(),
+                provider.id()
+            );
         }
         return Err(error).with_context(|| format!("cannot create {}", home.display()));
     }
-    share_config(&home);
-    Ok(home)
-}
-
-/// Signs out and deletes a profile, or unlinks a profile alias.
-pub(crate) fn remove(name: &str) -> Result<()> {
-    let home = existing(name)?;
-    if !home.is_symlink() {
-        crate::launch::logout(&home)?;
+    if provider == Provider::Codex {
+        share_config(&home);
     }
-    fs::remove_dir_all(&home).with_context(|| format!("cannot remove {}", home.display()))
+    let profile = Profile {
+        provider,
+        name: name.to_owned(),
+        entry: home,
+    };
+    println!("Sign in to {} in your browser.", provider.label());
+    provider.auth(&profile.home()?, "login").with_context(|| {
+        format!(
+            "account created; retry with: cx login {}",
+            profile.shortcut()
+        )
+    })
 }
 
-/// Lists local profiles in name order with their Codex sign-in status.
-pub(crate) fn all() -> Result<Vec<Profile>> {
-    let root = dir()?;
-    let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).with_context(|| format!("cannot list {}", root.display())),
-    };
+/// Lists accounts grouped by provider and sorted by name within each group.
+pub(crate) fn all(include_dangling: bool) -> Result<Vec<Profile>> {
     let mut profiles = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| format!("cannot list {}", root.display()))?;
-        let Ok(name) = entry.file_name().into_string() else {
+    for provider in Provider::ALL {
+        let Some(root) = provider.root()? else {
             continue;
         };
-        if check_existing_name(&name).is_err() {
-            continue;
-        }
-        let path = entry.path();
-        match fs::metadata(&path) {
-            Ok(metadata) if !metadata.is_dir() => continue,
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+                return Err(error).with_context(|| format!("cannot list {}", root.display()))
             }
-            Ok(_) => {}
+        };
+        let start = profiles.len();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("cannot list {}", root.display()))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let home = entry.path();
+            if check_existing_name(&name).is_ok() && is_profile(&home, include_dangling)? {
+                profiles.push(Profile {
+                    provider,
+                    name,
+                    entry: home,
+                });
+            }
         }
-        profiles.push(Profile {
-            name,
-            signed_in: crate::launch::signed_in(&path),
-            email: email(&path.join("auth.json")),
-        });
+        profiles[start..].sort_by(|a, b| a.name.cmp(&b.name));
     }
-    profiles.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(profiles)
 }
 
@@ -135,15 +184,6 @@ fn share_config(profile: &Path) {
             eprintln!("could not link config.toml: {error}");
         }
     }
-}
-
-fn email(auth: &Path) -> Option<String> {
-    let text = fs::read_to_string(auth).ok()?;
-    let auth: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let token = auth.pointer("/tokens/id_token")?.as_str()?;
-    let claims = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
-    Some(claims.get("email")?.as_str()?.to_owned())
 }
 
 #[cfg(test)]
@@ -168,20 +208,5 @@ mod tests {
             assert!(check_name(name).is_err());
         }
         assert!(check_existing_name("--help").is_ok());
-    }
-
-    #[test]
-    fn email_is_read_from_the_id_token_claims() {
-        let claims = URL_SAFE_NO_PAD.encode(r#"{"email":"me@example.com"}"#);
-        let auth = format!(r#"{{"tokens":{{"id_token":"x.{claims}.y"}}}}"#);
-        let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("auth.json");
-        fs::write(&file, auth).unwrap();
-        assert_eq!(email(&file).as_deref(), Some("me@example.com"));
-    }
-
-    #[test]
-    fn email_is_none_for_a_missing_file() {
-        assert_eq!(email(Path::new("/nonexistent/auth.json")), None);
     }
 }
