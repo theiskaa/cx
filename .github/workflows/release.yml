@@ -1,0 +1,63 @@
+name: Release
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+      - name: Test and build
+        run: |
+          rustup update stable --no-self-update
+          rustup target add --toolchain stable "$TARGET"
+          cargo +stable test --locked --target "$TARGET"
+          cargo +stable build --locked --release --target "$TARGET"
+          cp "target/$TARGET/release/cx" "cx-$TARGET"
+          "./cx-$TARGET" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cx-${{ matrix.target }}
+          path: cx-${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: cx-*
+          merge-multiple: true
+      - name: Publish binaries and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("../Cargo.toml", "rb"))["package"]["version"])')
+          sha256sum cx-* > SHA256SUMS
+          gh release create "$tag" cx-* SHA256SUMS --target "$GITHUB_SHA" \
+            --title "cx $tag" --generate-notes
