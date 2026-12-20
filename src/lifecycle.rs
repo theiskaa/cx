@@ -2,7 +2,8 @@
 
 use crate::profiles::Profile;
 use anyhow::{bail, Context, Result};
-use nix::fcntl::{Flock, FlockArg};
+use nix::fcntl::{open, Flock, FlockArg, OFlag};
+use nix::sys::stat::Mode;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -74,10 +75,10 @@ impl<'a> Removal<'a> {
         };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let flags = nix::libc::O_NOFOLLOW;
-        let original = OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(&profile.entry)
+        // OpenOptions masks O_ACCMODE, which includes O_PATH on musl.
+        let flags = OFlag::from_bits_retain(flags) | OFlag::O_CLOEXEC;
+        let original = open(profile.entry.as_path(), flags, Mode::empty())
+            .map(File::from)
             .with_context(|| format!("cannot open {}", profile.entry.display()))?;
         Ok(Self { profile, original })
     }
