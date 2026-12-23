@@ -26,6 +26,11 @@ pub fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// Reports whether a full-screen interface can run.
+pub fn terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 pub fn columns(rows: &[Vec<String>]) -> Vec<String> {
     let widest = rows
         .iter()

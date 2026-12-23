@@ -66,11 +66,11 @@ pub fn select(question: &str, items: &[String], instead: &str) -> Result<usize> 
         .ok_or_else(|| anyhow::Error::new(Cancelled))
 }
 
-pub fn confirm(question: &str, instead: &str) -> Result<bool> {
+pub fn confirm(question: &str, default: bool, instead: &str) -> Result<bool> {
     ready(instead)?;
     Confirm::with_theme(&theme())
         .with_prompt(question)
-        .default(false)
+        .default(default)
         .interact_opt()
         .map_err(failed)?
         .ok_or_else(|| anyhow::Error::new(Cancelled))

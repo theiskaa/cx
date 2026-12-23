@@ -1,6 +1,6 @@
 //! Serializes profile creation and removal and binds confirmation to an existing entry.
 
-use crate::profiles::Profile;
+use crate::profiles::{self, Profile};
 use anyhow::{bail, Context, Result};
 use nix::fcntl::{open, Flock, FlockArg, OFlag};
 use nix::sys::stat::Mode;
@@ -14,8 +14,16 @@ pub(crate) fn lock_account(path: &Path) -> Result<Flock<File>> {
         .file_name()
         .and_then(|s| s.to_str())
         .context("invalid profile name")?;
+    lock(&path.with_file_name(format!(".cx-lock-{name}")))
+}
+
+/// Serializes changes to the names and default account within a provider's root.
+pub(crate) fn lock_names(root: &Path) -> Result<Flock<File>> {
+    lock(&root.join(".cx-names-lock"))
+}
+
+fn lock(path: &Path) -> Result<Flock<File>> {
     // Keep the lock file after unlocking so all contenders lock the same inode.
-    let path = path.with_file_name(format!(".cx-lock-{name}"));
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -23,7 +31,7 @@ pub(crate) fn lock_account(path: &Path) -> Result<Flock<File>> {
         .truncate(false)
         .custom_flags(nix::libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("cannot open lock {}", path.display()))?;
     Flock::lock(lock, FlockArg::LockExclusive)
         .map_err(|(_, error)| error)
@@ -52,7 +60,7 @@ pub(crate) fn login(profile: &Profile) -> Result<()> {
     profile.provider.auth(&home, "login")
 }
 
-fn same_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+pub(crate) fn same_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     (left.dev(), left.ino()) == (right.dev(), right.ino())
 }
 
@@ -60,6 +68,7 @@ fn same_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
 pub(crate) struct Removal<'a> {
     profile: &'a Profile,
     original: File,
+    label: Option<String>,
 }
 
 impl<'a> Removal<'a> {
@@ -80,7 +89,11 @@ impl<'a> Removal<'a> {
         let original = open(profile.entry.as_path(), flags, Mode::empty())
             .map(File::from)
             .with_context(|| format!("cannot open {}", profile.entry.display()))?;
-        Ok(Self { profile, original })
+        Ok(Self {
+            profile,
+            original,
+            label: profiles::label(&profile.entry)?,
+        })
     }
 
     /// Removes the confirmed entry while excluding concurrent adds and removals.
@@ -91,7 +104,7 @@ impl<'a> Removal<'a> {
         let verify = || -> Result<()> {
             let current = fs::symlink_metadata(entry)
                 .with_context(|| format!("account changed before removal: {}", entry.display()))?;
-            if !same_entry(&current, &original) {
+            if !same_entry(&current, &original) || profiles::label(entry)? != self.label {
                 bail!("account changed before removal: {}", entry.display());
             }
             Ok(())
@@ -104,7 +117,12 @@ impl<'a> Removal<'a> {
                 .provider
                 .auth(&entry.canonicalize()?, "logout")?;
             verify()?;
-            fs::remove_dir_all(entry)
+            fs::remove_dir_all(entry).inspect_err(|_| {
+                // The name may already be gone, but a retry needs it to find what is left.
+                if let Some(label) = &self.label {
+                    let _ = profiles::set_label(entry, label);
+                }
+            })
         }
         .with_context(|| format!("cannot remove {}", entry.display()))
     }

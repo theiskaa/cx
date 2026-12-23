@@ -1,5 +1,6 @@
 //! Provider-specific commands, credential status, and profile locations.
 
+use crate::{defaults, headless, ui};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::env;
@@ -57,6 +58,32 @@ impl Provider {
         }
     }
 
+    /// Finds the provider with this executable name.
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|provider| provider.id() == id)
+    }
+
+    /// The directory used by the CLI when no account is selected.
+    pub(crate) fn own_home(self) -> &'static str {
+        match self {
+            Self::Codex => "~/.codex",
+            Self::Claude => "~/.claude",
+        }
+    }
+
+    /// The variable that selects the CLI's configuration directory.
+    pub(crate) fn home_variable(self) -> &'static str {
+        match self {
+            Self::Codex => "CODEX_HOME",
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+        }
+    }
+
+    /// A configuration directory already selected by the environment.
+    pub(crate) fn selected_home(self) -> Option<OsString> {
+        env::var_os(self.home_variable()).filter(|home| !home.is_empty())
+    }
+
     /// Resolves the provider's storage root and rejects overlapping account trees.
     pub(crate) fn root(self) -> Result<Option<PathBuf>> {
         let Some(root) = self.configured_root()? else {
@@ -80,7 +107,8 @@ impl Provider {
         Ok(Some(here))
     }
 
-    fn configured_root(self) -> Result<Option<PathBuf>> {
+    /// Locates the storage root without comparing it with the other provider's.
+    pub(crate) fn configured_root(self) -> Result<Option<PathBuf>> {
         let (variable, folder) = match self {
             Self::Codex => ("CX_PROFILES_DIR", ".codex-profiles"),
             Self::Claude => ("CX_CLAUDE_PROFILES_DIR", ".claude-profiles"),
@@ -98,30 +126,39 @@ impl Provider {
 
     /// Checks that this CLI is executable before allocating a profile.
     pub(crate) fn require_installed(self) -> Result<()> {
-        let path = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-        let installed = env::split_paths(&path).any(|dir| {
-            let file = dir.join(self.id());
-            file.is_file() && nix::unistd::access(&file, nix::unistd::AccessFlags::X_OK).is_ok()
-        });
-        if !installed {
-            bail!(
-                "cannot find executable '{}' on PATH; install {} before adding an account",
-                self.id(),
-                self.label()
-            );
-        }
-        Ok(())
+        self.executable().map(drop)
     }
 
-    fn command(self, home: &Path) -> Command {
-        let mut cmd = Command::new(self.id());
-        match self {
-            Self::Codex => cmd.env("CODEX_HOME", home),
-            Self::Claude => cmd
-                .env("CLAUDE_CONFIG_DIR", home)
-                .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+    /// Finds the real CLI, skipping cx's own launchers so a launch cannot loop back.
+    fn executable(self) -> Result<PathBuf> {
+        let shims = defaults::shim_dir();
+        on_path(self.id())
+            .into_iter()
+            .find(|file| file.parent() != shims.as_deref() && !is_cx(file))
+            .with_context(|| {
+                format!(
+                    "cannot find executable '{}' on PATH; install {} first",
+                    self.id(),
+                    self.label()
+                )
+            })
+    }
+
+    /// Reports whether typing the CLI's name in this environment runs cx.
+    pub(crate) fn opens_through_cx(self) -> bool {
+        on_path(self.id()).first().is_some_and(|file| is_cx(file))
+    }
+
+    fn command(self, home: Option<&Path>) -> Result<Command> {
+        let mut cmd = Command::new(self.executable()?);
+        match home {
+            Some(home) => cmd.env(self.home_variable(), home),
+            None => cmd.env_remove(self.home_variable()),
         };
-        cmd
+        if self == Self::Claude {
+            cmd.env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR");
+        }
+        Ok(cmd)
     }
 
     /// Replaces cx with the selected CLI and forwards the user's arguments.
@@ -129,8 +166,12 @@ impl Provider {
         if self == Self::Claude {
             match claude_auth_options(args) {
                 Some(options) => {
-                    if let Status::External(source) = self.status_with_options(home, &options) {
+                    let status = self.status_with_options(Some(home), &options);
+                    if let Status::External(source) = status {
                         eprintln!("Claude Code is using {source} for this launch.");
+                        if env::var_os("ANTHROPIC_API_KEY").is_some_and(|key| !key.is_empty()) {
+                            eprintln!("Unset ANTHROPIC_API_KEY to use this account's own sign-in.");
+                        }
                     }
                 }
                 None => eprintln!(
@@ -138,13 +179,25 @@ impl Provider {
                 ),
             }
         }
-        let error = self.command(home).args(args).exec();
+        if self == Self::Codex && !ui::terminal() {
+            return self.exec(Some(home), &headless::codex_args(args));
+        }
+        self.exec(Some(home), args)
+    }
+
+    /// Replaces cx with the real CLI, leaving the environment alone when no home is given.
+    pub(crate) fn exec(self, home: Option<&Path>, args: &[OsString]) -> Result<()> {
+        let mut cmd = match home {
+            Some(_) => self.command(home)?,
+            None => Command::new(self.executable()?),
+        };
+        let error = cmd.args(args).exec();
         bail!("cannot run {}: {error}", self.id())
     }
 
     /// Runs login or logout with the same profile directory used at launch.
     pub(crate) fn auth(self, home: &Path, action: &str) -> Result<()> {
-        let mut cmd = self.command(home);
+        let mut cmd = self.command(Some(home))?;
         if self == Self::Claude {
             cmd.arg("auth");
         }
@@ -160,15 +213,23 @@ impl Provider {
 
     /// Reads the identity reported by the provider's credential backend.
     pub(crate) fn status(self, home: &Path) -> Status {
-        self.status_with_options(home, &[])
+        self.status_with_options(Some(home), &[])
     }
 
-    fn status_with_options(self, home: &Path, options: &[&OsStr]) -> Status {
+    /// Reports whether the CLI has no usable sign-in outside cx.
+    pub(crate) fn is_signed_out_by_default(self) -> bool {
+        matches!(self.status_with_options(None, &[]), Status::SignedOut)
+    }
+
+    fn status_with_options(self, home: Option<&Path>, options: &[&OsStr]) -> Status {
         let args: &[&str] = match self {
             Self::Codex => &["login", "status"],
             Self::Claude => &["auth", "status", "--json"],
         };
-        let Ok(output) = self.command(home).args(options).args(args).output() else {
+        let output = self
+            .command(home)
+            .and_then(|mut cmd| Ok(cmd.args(options).args(args).output()?));
+        let Ok(output) = output else {
             return Status::Unknown;
         };
         match self {
@@ -176,6 +237,23 @@ impl Provider {
             Self::Claude => claude_status(&output),
         }
     }
+}
+
+/// Lists every executable with this name in `PATH` order.
+pub(crate) fn on_path(name: &str) -> Vec<PathBuf> {
+    let path = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    env::split_paths(&path)
+        .filter_map(|dir| std::path::absolute(Path::new(".").join(dir).join(name)).ok())
+        .filter(|file| {
+            file.is_file() && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok()
+        })
+        .collect()
+}
+
+/// Reports whether this path runs the current cx binary.
+pub(crate) fn is_cx(file: &Path) -> bool {
+    let own = env::current_exe().and_then(|program| program.canonicalize());
+    matches!((file.canonicalize(), own), (Ok(file), Ok(own)) if file == own)
 }
 
 fn claude_auth_options(args: &[OsString]) -> Option<Vec<&OsStr>> {
@@ -228,9 +306,9 @@ fn resolved_root(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn codex_status(home: &Path, output: &Output) -> Status {
+fn codex_status(home: Option<&Path>, output: &Output) -> Status {
     if output.status.success() {
-        return Status::SignedIn(email(&home.join("auth.json")));
+        return Status::SignedIn(home.and_then(|home| email(&home.join("auth.json"))));
     }
     // Codex also exits with 1 for configuration and credential-store errors.
     if output.status.code() == Some(1)
